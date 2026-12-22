@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -117,6 +118,14 @@ type Config struct {
 	// is otherwise denied for every account and remembered across restarts.
 	DisableDynamicAppIDDeny bool
 
+	// DisableH5A8KeyFallback disables automatic fallback from H5 1254 (-12028)
+	// to A8Key 5112 web confirmation; false keeps fallback enabled by default.
+	DisableH5A8KeyFallback bool
+
+	// DisableH5PreferNonAppstore keeps H5 fleet dispatch in default LRU order
+	// instead of preferring non-appstore members; false prefers non-appstore.
+	DisableH5PreferNonAppstore bool
+
 	// CodeDynamicDenyThreshold is how many distinct accounts must fail an
 	// AppID before it is denied (a fixed total of failures denies it too, so
 	// single-account deployments are covered); zero keeps the default of two.
@@ -149,11 +158,13 @@ type App struct {
 	dynamicAppIDs      *dynamicAppIDDeny
 	pacer              *accountPacer
 	codeBurst          *codeBurstLimiter
+	h5PreferNonAppstore atomic.Bool
 
-	mu                sync.Mutex
-	qrSessions        map[string]*qrLoginSession
-	quickSessions     map[string]quickLoginSession
-	fleetDemoted      map[int64]fleetPenalty
+	mu                     sync.Mutex
+	qrSessions             map[string]*qrLoginSession
+	quickSessions          map[string]quickLoginSession
+	rejectedAccountDevices map[int64]map[string]struct{}
+	fleetDemoted           map[int64]fleetPenalty
 	refreshLocksMu    sync.Mutex
 	refreshLocks      map[int64]chan struct{}
 	loginMu           sync.Mutex
@@ -297,6 +308,7 @@ func NewApp(cfg Config) (*App, error) {
 	poolCfg.LoginWindow = cfg.LoginWindow
 	poolCfg.FreshSessionWindow = cfg.FreshSessionWindow
 	poolCfg.RecoveryCooldown = cfg.RecoveryCooldown
+	poolCfg.DisableH5A8KeyFallback = cfg.DisableH5A8KeyFallback
 	pool := protocol.NewPool(poolCfg, db)
 	qrClient := qr.NewClient(cfg.RequestTimeout)
 	// The traffic limiter's configured values; tuning.json may override them at run time.
@@ -340,6 +352,23 @@ func NewApp(cfg Config) (*App, error) {
 	if pingChanged {
 		qr.ConfigureAppstoreSubscription(pingInterval, pingTimeout)
 	}
+	if raw := strings.TrimSpace(loadSetting(h5A8KeyFallbackSettingKey, "")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true":
+			pool.SetH5A8KeyFallbackEnabled(true)
+		case "0", "false":
+			pool.SetH5A8KeyFallbackEnabled(false)
+		}
+	}
+	h5PreferNonAppstore := !cfg.DisableH5PreferNonAppstore
+	if raw := strings.TrimSpace(loadSetting(h5PreferNonAppstoreSettingKey, "")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true":
+			h5PreferNonAppstore = true
+		case "0", "false":
+			h5PreferNonAppstore = false
+		}
+	}
 	app := &App{
 		updates:            newUpdateChecker(cfg.UpdateProxy, cfg.UpdateVersionURL),
 		cfg:                cfg,
@@ -367,6 +396,7 @@ func NewApp(cfg Config) (*App, error) {
 		proxyLeaseLocks:    map[int64]chan struct{}{},
 		keepAliveRetryAt:   map[int64]time.Time{},
 	}
+	app.h5PreferNonAppstore.Store(h5PreferNonAppstore)
 	// tuning.json changes the login budget and the fresh-session guard of the
 	// running pool without a restart.
 	app.pacer.onChange = func(s pacingSettings) {
@@ -788,6 +818,9 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := login.Client.PollQRCode(r.Context(), login.Session)
 		if err != nil {
+			if isTerminalCallbackError(err) {
+				a.retireCallbackFailedQRSession(login)
+			}
 			if writeCallbackError(w, err) {
 				return
 			}
@@ -820,6 +853,9 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 		}
 		result, err := a.getLoginBufferWithRetry(r.Context(), login)
 		if err != nil {
+			if isTerminalCallbackError(err) {
+				a.retireCallbackFailedQRSession(login)
+			}
 			writeBufferError(w, err, login.ProxyIn.ScanOnly)
 			return
 		}
@@ -857,9 +893,8 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.claimScannedAccount(r, acc.ID); err != nil {
-			login.mu.Lock()
 			login.cancelled = true
-			login.mu.Unlock()
+			dropAfterConfirm = true
 			if !existed {
 				a.deleteFailedScannedAccount(r.Context(), acc)
 			}
@@ -867,9 +902,8 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.saveNewAccountProxy(r.Context(), acc.ID, existed, login.ProxyIn, login.ProxySpec); err != nil {
-			login.mu.Lock()
 			login.cancelled = true
-			login.mu.Unlock()
+			dropAfterConfirm = true
 			if !existed {
 				// Do not leave a phantom account when the optional proxy save fails.
 				a.deleteFailedScannedAccount(r.Context(), acc)
@@ -1740,9 +1774,9 @@ func (a *App) reconcileDeviceSubscriptions(ctx context.Context) {
 			continue
 		}
 		login.mu.Lock()
-		cancelled := login.cancelled
+		retired := login.cancelled || login.callbackRejected
 		login.mu.Unlock()
-		if cancelled {
+		if retired {
 			continue
 		}
 		if key, ok := qr.DeviceSubscriptionKey(login.Session.Product, login.Session.ClientGUID); ok {
@@ -1802,6 +1836,7 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 	status := "alive"
 	acc, err := a.db.UpsertAccount(ctx, openid, loginBuffer, stringPtrMaybe(nick), stringPtrMaybe(nick), stringPtrMaybe(avatar), userInfo, creds.ToMapForScan(), &status, scanOnly...)
 	if err == nil {
+		a.clearAccountDeviceRejections(acc.ID)
 		if oldGUID != "" && (oldProduct != acc.ScanProduct() || !strings.EqualFold(oldGUID, strings.TrimSpace(creds.DeviceGUID))) {
 			a.releaseUnusedDeviceSubscription(ctx, oldProduct, oldGUID)
 		}
@@ -2167,6 +2202,10 @@ func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID
 	})
 }
 
+func (a *App) h5PreferNonAppstoreEnabled() bool {
+	return a.h5PreferNonAppstore.Load()
+}
+
 func (a *App) invokeH5Code(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, proxyValue string, fallbackDirect bool) (map[string]any, error) {
 	request := h5CodeParams(payload)
 	request.AppID = appID
@@ -2306,6 +2345,26 @@ func (a *App) dropQRSession(id string) {
 	delete(a.qrSessions, id)
 	a.mu.Unlock()
 	_ = os.Remove(a.resources.qrPath(id))
+	if unusedGUID != "" {
+		a.releaseUnusedDeviceSubscription(context.Background(), unusedProduct, unusedGUID)
+	}
+}
+
+// retireCallbackFailedQRSession keeps the session cached so repeated poll/confirm
+// requests continue returning the sanitized HTTP 422 refusal until TTL expiry,
+// while releasing its unused device subscription immediately.
+func (a *App) retireCallbackFailedQRSession(login *qrLoginSession) {
+	if login == nil {
+		return
+	}
+	var unusedProduct, unusedGUID string
+	login.mu.Lock()
+	login.callbackRejected = true
+	if login.Session != nil && login.Session.Credentials == nil && login.Session.ClientGUID != "" {
+		unusedProduct = login.Session.Product
+		unusedGUID = login.Session.ClientGUID
+	}
+	login.mu.Unlock()
 	if unusedGUID != "" {
 		a.releaseUnusedDeviceSubscription(context.Background(), unusedProduct, unusedGUID)
 	}
